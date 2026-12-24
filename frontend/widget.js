@@ -186,18 +186,23 @@ async function checkStatus() {
     if (turn === statusTurn) showStatus('waking');
   }, 1500);
 
+  // Not AbortSignal.timeout(): browsers from before 2022 lack it and would read as offline.
+  const controller = new AbortController();
+  const giveUpTimer = setTimeout(() => controller.abort(), 30000);
+
   /** @type {BackendStatus} */
   let status = 'offline';
   try {
     const response = await fetch(`${CONFIG.backendUrl}/health/ready`, {
       cache: 'no-store',
-      signal: AbortSignal.timeout(30000),
+      signal: controller.signal,
     });
     if (response.ok) status = 'online';
   } catch (err) {
     console.warn('Chat widget: backend status check failed:', err);
   }
   clearTimeout(slowTimer);
+  clearTimeout(giveUpTimer);
   if (turn === statusTurn) showStatus(status);
 }
 
