@@ -73,6 +73,11 @@
  */
 
 /**
+ * Whether the backend can answer. It sleeps when idle, so 'waking' is normal on a first visit.
+ * @typedef {'waking' | 'online' | 'offline'} BackendStatus
+ */
+
+/**
  * @typedef {Object} ChatWidgetApi
  * @property {() => void} init
  * @property {() => void} toggle
@@ -136,6 +141,65 @@ let isInitialised = false;
  * @type {Promise<void> | null}
  */
 let mountPromise = null;
+/** @type {BackendStatus} */
+let backendStatus = 'waking';
+/** Goes up with every new status source, so a slow check can't overwrite a newer result. */
+let statusTurn = 0;
+
+// ---------------------------------------------------------------------------
+// Backend status (header label + loading message)
+// ---------------------------------------------------------------------------
+
+/** @type {Record<BackendStatus, { label: string, loading: string }>} */
+const STATUS_TEXT = {
+  waking: { label: 'Waking', loading: `${CONFIG.assistant.name} is waking up…` },
+  online: { label: 'Online', loading: `${CONFIG.assistant.name} is getting ready…` },
+  offline: { label: 'Offline', loading: `${CONFIG.assistant.name} can't be reached right now.` },
+};
+
+/** @param {BackendStatus} status */
+function showStatus(status) {
+  backendStatus = status;
+  const tagline = document.querySelector('#mm-chat-panel .mm-header-tagline');
+  if (tagline) {
+    tagline.textContent = `${CONFIG.assistant.tagline} · ${STATUS_TEXT[status].label}`;
+  }
+  const loading = document.getElementById('mm-chat-loading');
+  if (loading) loading.textContent = STATUS_TEXT[status].loading;
+}
+
+/**
+ * Show a status learned from the chat itself; any check still running is ignored.
+ * @param {BackendStatus} status
+ */
+function settleStatus(status) {
+  statusTurn += 1;
+  showStatus(status);
+}
+
+/** Ask the backend if it is ready. The request also wakes a sleeping backend. */
+async function checkStatus() {
+  statusTurn += 1;
+  const turn = statusTurn;
+  // An awake backend answers well within this; a slower one is starting up.
+  const slowTimer = setTimeout(() => {
+    if (turn === statusTurn) showStatus('waking');
+  }, 1500);
+
+  /** @type {BackendStatus} */
+  let status = 'offline';
+  try {
+    const response = await fetch(`${CONFIG.backendUrl}/health/ready`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(30000),
+    });
+    if (response.ok) status = 'online';
+  } catch (err) {
+    console.warn('Chat widget: backend status check failed:', err);
+  }
+  clearTimeout(slowTimer);
+  if (turn === statusTurn) showStatus(status);
+}
 
 // ---------------------------------------------------------------------------
 // Custom SSE Streaming Adapter
@@ -159,6 +223,8 @@ function createCustomAdapter() {
         });
 
         if (!response.ok) {
+          // A 4xx (such as the rate limit) means the backend is up.
+          if (response.status >= 500) settleStatus('offline');
           observer.error(new Error(`Server returned ${response.status}`));
           return;
         }
@@ -201,11 +267,13 @@ function createCustomAdapter() {
             }
 
             if (data.error) {
+              settleStatus('offline');
               observer.error(new Error(data.error));
               return;
             }
 
             if (data.done) {
+              settleStatus('online');
               if (data.thread_id) {
                 threadId = data.thread_id;
               }
@@ -231,6 +299,7 @@ function createCustomAdapter() {
         observer.complete();
       } catch (err) {
         console.error('Chat stream error:', err);
+        settleStatus('offline');
         observer.error(/** @type {Error} */ (err));
       }
     },
@@ -255,9 +324,11 @@ async function initConversation() {
     /** @type {ChatInitReply} */
     const data = await response.json();
     threadId = data.thread_id;
+    settleStatus('online');
     return data.greeting;
   } catch (err) {
     console.error('Failed to initialise conversation:', err);
+    settleStatus('offline');
     return (
       "Hey there! I'm TARS, an AI solutions advisor working with Mark. " +
       "Whether you need help with IT automation, data engineering, " +
@@ -278,6 +349,13 @@ async function mountChat() {
     console.error('Chat widget: #mm-chat-container not found; cannot mount chat.');
     return;
   }
+
+  // Without this the panel is blank until /chat/init returns.
+  const loading = document.createElement('div');
+  loading.id = 'mm-chat-loading';
+  loading.setAttribute('role', 'status');
+  container.replaceChildren(loading);
+  showStatus(backendStatus);
 
   const { createAiChat } = await import(
     // @ts-expect-error -- CDN ESM URL; no local type declarations for @nlux/core.
@@ -320,6 +398,7 @@ async function mountChat() {
       height: '100%',
     });
 
+  loading.remove();
   chatInstance.mount(container);
   isInitialised = true;
 }
@@ -350,11 +429,15 @@ function toggleChat() {
     bubbleIcon.style.display = 'none';
     closeIcon.style.display = 'block';
 
+    // It may have gone back to sleep since the last check.
+    checkStatus();
+
     // Cleared when settled, so a later open retries after a failed mount.
     if (!isInitialised && !mountPromise) {
       mountPromise = mountChat()
         .catch((err) => {
           console.error('Chat widget: failed to mount chat:', err);
+          settleStatus('offline');
         })
         .finally(() => {
           mountPromise = null;
@@ -528,6 +611,9 @@ function injectWidget() {
     bubble.classList.add('pulse');
     setTimeout(() => bubble.classList.remove('pulse'), 3000);
   }, 5000);
+
+  // Start waking the backend now, before the visitor opens the chat.
+  checkStatus();
 }
 
 // ---------------------------------------------------------------------------

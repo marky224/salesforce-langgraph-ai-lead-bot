@@ -189,6 +189,20 @@
   min-height: 0;
 }
 
+/* Shown from opening the chat until the greeting arrives */
+#mm-chat-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 0 24px;
+  box-sizing: border-box;
+  text-align: center;
+  font-family: var(--mm-font);
+  font-size: 13.5px;
+  color: var(--mm-text-muted);
+}
+
 #mm-chat-container .nlux-AiChat-root {
   height: 100% !important;
   border-radius: 0 !important;
