@@ -230,10 +230,10 @@ salesforce-langgraph-ai-lead-bot/
 │   │       └── schemas.py           # Pydantic models + enums
 │   ├── tests/
 │   │   ├── conftest.py
-│   │   ├── test_contracts.py        # 3 enum/score-table contract guards
-│   │   ├── test_graph.py            # 39 node unit tests
-│   │   ├── test_tools.py            # 21 tool + scoring tests
-│   │   └── test_e2e.py              # 3 end-to-end conversation tests
+│   │   ├── test_contracts.py        # Enum/score-table contract guards
+│   │   ├── test_graph.py            # Node unit tests
+│   │   ├── test_tools.py            # Tool + scoring tests
+│   │   └── test_e2e.py              # End-to-end conversation tests
 │   ├── Dockerfile
 │   ├── docker-compose.yml
 │   └── requirements.txt
