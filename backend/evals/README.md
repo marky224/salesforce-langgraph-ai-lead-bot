@@ -179,14 +179,13 @@ are never traced.
 - Visitor text goes into the judge prompt, so a visitor can steer a score (prompt injection). The damage
   stops at the score: it is always 1, 0.5 or 0, and nothing the judge writes is stored.
 - Two runs at the same time can write a key twice. Run one at a time.
-- One run reads at most 1,000 node runs from the listing. It sends LangSmith no `limit`, because the
-  server refuses one over 100; it reads the listing page by page and stops at 1,000 itself. When it stops
-  there it prints `scan cap reached`, and the turns past that point were not seen.
+- One run reads at most 1,000 node runs from the listing, page by page. When it stops there it prints
+  `scan cap reached`, and the turns past that point were not seen.
 - A feedback write that fails is tried 3 times, then the run stops (exit 1). How long that takes depends on
-  how the server fails. When it answers with an error (a 500 or a 404), the waits add up to about 3
-  seconds. On a rate limit (429) they follow the server's `Retry-After`, about 12 times its value in all,
-  or about 90 seconds when the server sends none. When the server stops answering, the client's HTTP
-  adapter retries each attempt itself (4 tries, each up to the 60-second read timeout), so one write can
+  how the server fails, because the client's HTTP adapter makes up to 4 tries of each attempt. A 404 takes
+  about 3 seconds (the adapter doesn't repeat it), a 500 about 13. On a rate limit (429) the waits follow
+  the server's `Retry-After`, about 12 times its value in all, or about 100 seconds when the server sends
+  none. When the server stops answering, each try lasts up to the 60-second read timeout, so one write can
   wait about 12 minutes before it raises. A refused key (401 or 403) stops the run at once. The command
   prints nothing while it waits.
 - A phone number that the tracer itself misses is sent as it was stored. The tracer's phone pattern skips

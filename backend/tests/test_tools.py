@@ -7,7 +7,9 @@ Salesforce tests mock the simple_salesforce client.
 
 from __future__ import annotations
 
+import json
 import logging
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -828,3 +830,66 @@ class TestSalesforceAuthTimeout:
         reset_sf_client()
         _get_sf_client()
         assert timeouts == [7.0]
+
+
+class TestSalesforceCallTimeout:
+    """
+    The lead lookup and the writes must pass a timeout too: simple_salesforce sets
+    none, and a call that hangs never reaches the failed-write alert. Read at the
+    HTTP adapter, the last step before the network.
+    """
+
+    @pytest.fixture
+    def sent(self, monkeypatch, request) -> list[tuple[str, str, Any]]:
+        """Each data call as (method, object, timeout). The param is the login flow that works."""
+        import requests
+
+        flow = getattr(request, "param", "client_credentials")
+        calls: list[tuple[str, str, Any]] = []
+
+        def token_reply(_url, data=None, **_kwargs):
+            if data["grant_type"] == flow:
+                return _FakeResp(200, _TOKEN_OK)
+            return _FakeResp(400, {"error": "unsupported_grant_type"})
+
+        def send(_adapter, prepared, timeout=None, **_kwargs):
+            parts = prepared.path_url.split("?")[0].strip("/").split("/")
+            calls.append((prepared.method, parts[4 if "sobjects" in parts else 3], timeout))
+            response = requests.Response()
+            response.status_code = 200
+            reply = {"records": []} if prepared.method == "GET" else {"success": True, "id": "00Q1"}
+            response._content = json.dumps(reply).encode()
+            return response
+
+        _set_sf_creds(monkeypatch)
+        monkeypatch.setattr(requests, "post", token_reply)
+        monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+        return calls
+
+    @staticmethod
+    async def _look_up_and_write() -> None:
+        from app.tools.salesforce import create_lead, create_transcript_task, find_lead_by_email
+
+        await find_lead_by_email("ada@example.com")
+        await create_lead({"last_name": "Lovelace", "company": "Acme"}, {})
+        await create_transcript_task("00Q1", "Visitor: Hi")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sent", ["client_credentials", "password"], indirect=True)
+    async def test_every_data_call_has_the_timeout(self, sent):
+        await self._look_up_and_write()
+        assert sent == [
+            ("GET", "query", 30.0),
+            ("POST", "Lead", 30.0),
+            ("POST", "Task", 30.0),
+            ("PATCH", "Lead", 30.0),  # the Task's Id on the Lead
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_setting_reaches_the_data_calls(self, sent, monkeypatch):
+        monkeypatch.setenv("SF_REQUEST_TIMEOUT", "7")
+        from app.config import get_settings
+
+        get_settings.cache_clear()
+        await self._look_up_and_write()
+        assert {timeout for *_, timeout in sent} == {7.0}
