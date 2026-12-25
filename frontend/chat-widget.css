@@ -192,8 +192,10 @@
 /* Shown from opening the chat until the greeting arrives */
 #mm-chat-loading {
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 20px;
   height: 100%;
   padding: 0 24px;
   box-sizing: border-box;
@@ -201,6 +203,59 @@
   font-family: var(--mm-font);
   font-size: 13.5px;
   color: var(--mm-text-muted);
+}
+
+/* Startup text: widget.js adds a line at a time, each one types itself */
+.mm-startup {
+  width: 290px;
+  max-width: 100%;
+  min-height: 168px;
+  box-sizing: border-box;
+  padding: 12px 14px;
+  background: #10111f;
+  border: 1px solid var(--mm-border);
+  border-radius: 8px;
+  text-align: left;
+  font-family: ui-monospace, Menlo, Consolas, 'DejaVu Sans Mono', monospace;
+  font-size: min(12.5px, 3.3vw); /* the longest line still fits a 320px phone */
+  line-height: 20px;
+  color: #34d399;
+}
+
+.mm-startup-line {
+  display: flex;
+  white-space: pre;
+}
+
+.mm-startup-line::before { content: '> '; }
+
+.mm-startup-line:last-child::after {
+  content: '';
+  width: 1ch;
+  height: 14px;
+  margin: 3px 0 0 2px;
+  background: currentColor;
+  animation: mm-startup-cursor 1s step-end infinite;
+}
+
+.mm-startup-text {
+  flex: none;
+  width: calc(var(--mm-chars) * 1ch);
+  overflow: hidden;
+  animation: mm-startup-type calc(var(--mm-chars) * var(--mm-char-ms)) steps(var(--mm-chars)) backwards;
+}
+
+/* Phones held sideways: no room for the box and the message, so keep the message */
+@media (max-height: 430px) {
+  .mm-startup { display: none; }
+}
+
+@keyframes mm-startup-type {
+  from { width: 0; }
+}
+
+@keyframes mm-startup-cursor {
+  50% { opacity: 0; }
 }
 
 #mm-chat-container .nlux-AiChat-root {
@@ -338,4 +393,6 @@
   #mm-chat-bubble { transition: none; }
   #mm-chat-bubble.pulse { animation: none; }
   #mm-completion-banner { animation: none; }
+  .mm-startup-text,
+  .mm-startup-line:last-child::after { animation: none; }
 }
