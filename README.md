@@ -250,14 +250,14 @@ salesforce-langgraph-ai-lead-bot/
     ├── deploy/                      # Apex classes (SFDX project)
     │   └── force-app/main/default/classes/
     │       ├── ProcessWebChatLead.cls       # Consolidated Agentforce action
-    │       ├── ProcessWebChatLeadTest.cls   # Test class (12/12 passing)
+    │       ├── ProcessWebChatLeadTest.cls   # Its Apex tests (run in Salesforce)
     │       └── ...
     └── agentscript/                 # Agent Script CLI workflow
         ├── sfdx-project.json
         └── force-app/main/default/aiAuthoringBundles/
             └── Lead_Qualification_Follow_Up_Agent/
                 ├── Lead_Qualification_Follow_Up_Agent.agent
-                └── Lead_Qualification_Follow_Up_Agent.aiAuthoringBundle-meta.xml
+                └── Lead_Qualification_Follow_Up_Agent.bundle-meta.xml
 ```
 
 ---
