@@ -135,7 +135,7 @@ class Settings(BaseSettings):
     sf_request_timeout: float = Field(
         default=30.0,
         gt=0,
-        description="Timeout (seconds) for the Salesforce OAuth token HTTP calls.",
+        description="Timeout (seconds) for each Salesforce HTTP call: the token calls and the data calls.",
     )
 
     # --- Persistence -------------------------------------------------------

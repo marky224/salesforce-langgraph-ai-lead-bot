@@ -35,7 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import date
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,20 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Salesforce client singleton
 # ---------------------------------------------------------------------------
+
+def _sf_session(timeout: float) -> Any:
+    """
+    The HTTP session for the Salesforce data calls, with a timeout on each.
+
+    simple_salesforce sets none, so a call that hangs would never fail: no
+    failed-write alert, and the visitor's next messages would wait behind it.
+    """
+    import requests
+
+    session: Any = requests.Session()
+    session.request = partial(session.request, timeout=timeout)  # a call's own timeout wins
+    return session
+
 
 @lru_cache(maxsize=1)
 def _get_sf_client() -> Any:
@@ -103,6 +117,7 @@ def _get_sf_client() -> Any:
                 sf = Salesforce(
                     instance_url=token_data["instance_url"],
                     session_id=token_data["access_token"],
+                    session=_sf_session(s.sf_request_timeout),
                 )
                 logger.info(
                     "Salesforce client authenticated via Client Credentials Flow (instance: %s)",
@@ -156,6 +171,7 @@ def _get_sf_client() -> Any:
     sf = Salesforce(
         instance_url=token_data["instance_url"],
         session_id=token_data["access_token"],
+        session=_sf_session(s.sf_request_timeout),
     )
     logger.info(
         "Salesforce client authenticated via OAuth2 username-password (instance: %s)",
