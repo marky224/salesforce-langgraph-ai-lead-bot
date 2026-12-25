@@ -105,7 +105,7 @@ stateDiagram-v2
 ```mermaid
 erDiagram
     LEAD ||--o{ TASK : "WhoId"
-    LEAD ||--o| OPPORTUNITY : "ConvertedOpportunityId"
+    LEAD ||..o| OPPORTUNITY : "Apex creates one, no stored link"
 
     LEAD {
         string FirstName
@@ -135,9 +135,9 @@ erDiagram
     }
 
     OPPORTUNITY {
-        string Name "Company - Web Chat Inquiry"
+        string Name "Company — Web Chat Lead"
         string StageName "Qualification"
-        currency Amount "Midpoint of budget"
+        currency Amount "75,000 or 150,000 by budget range"
         date CloseDate "Based on timeline"
         string LeadSource "Web Chat"
     }
@@ -219,7 +219,7 @@ pie title Lead Score Breakdown (100 points max)
 | Dimension | Points | High Value | Low Value |
 |---|---|---|---|
 | Budget | 0-25 | $100K+ = 25 pts | Unknown = 0 pts |
-| Timeline | 0-20 | Immediate = 20 pts | Just exploring = 2 pts |
+| Timeline | 0-20 | Immediate = 20 pts | Just exploring = 3 pts |
 | Company Size | 0-15 | 1000+ = 15 pts | 1-10 = 4 pts |
 | Decision Maker | 0-15 | Yes = 15 pts | Unknown = 0 pts |
 | Pain Points | 0-15 | 3+ = 15 pts | 0 = 0 pts |
@@ -229,4 +229,4 @@ pie title Lead Score Breakdown (100 points max)
 |---|---|---|
 | **High** | 70-100 | 3 tasks + email + opportunity (if score ≥ 80 and budget ≥ $50K) |
 | **Medium** | 40-69 | 2 tasks + email |
-| **Low** | 0-39 | 1 nurture task |
+| **Low** | 0-39 | 1 task + email |
