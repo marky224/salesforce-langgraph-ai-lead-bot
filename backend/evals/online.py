@@ -65,12 +65,13 @@ What is written
     the bar (``calibration.is_validated``); under the bar the judge isn't called. Writes
     are synchronous: the client has no upload queue, so a failed write raises and stops
     the run. A write gets 3 attempts, not the client's default 10. How long a write that
-    keeps failing waits depends on how the server fails: an error answer (a 500 or a 404)
-    stops the run after about 3 seconds; a rate limit (429) after about 12 times the
-    server's Retry-After, or about 90 seconds when it sends none; a server that stops
-    answering after about 12 minutes, because the client's HTTP adapter retries each
-    attempt itself (4 tries, each up to the 60-second read timeout). The two code checks
-    are written before the judge is called, so a key that can't write costs no judge call.
+    keeps failing waits depends on how the server fails, because the client's HTTP
+    adapter makes up to 4 tries of each attempt: a 404 stops the run after about 3
+    seconds (the adapter doesn't repeat it), a 500 after about 13; a rate limit (429)
+    after about 12 times the server's Retry-After, or about 100 seconds when it sends
+    none; a server that stops answering after about 12 minutes (each try up to the
+    60-second read timeout). The two code checks are written before the judge is called,
+    so a key that can't write costs no judge call.
 
 Keys
     ``LANGSMITH_API_KEY`` always and ``ANTHROPIC_API_KEY`` with ``--write``, both through
@@ -728,10 +729,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # The key is passed explicitly: a bare Client() reads only the process environment,
     # which a key set in .env never reaches. No upload queue, so a feedback write is a
-    # plain POST that raises when it fails.
+    # plain POST that raises when it fails. The sampling rate is fixed too: with one from
+    # the shell (LANGSMITH_TRACING_SAMPLING_RATE) the client skips the feedback of the
+    # traces it leaves out and doesn't raise, so an unsent row would count as written.
     client = Client(
         api_key=settings.langsmith_api_key.get_secret_value(),
         auto_batch_tracing=False,
+        tracing_sampling_rate=1.0,
     )
     judge = judges.persona_adherence_judge() if use_judge else None
     return asyncio.run(

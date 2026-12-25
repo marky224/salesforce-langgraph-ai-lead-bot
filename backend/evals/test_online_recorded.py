@@ -1052,6 +1052,9 @@ def test_feedback_goes_to_the_root_run_synchronously(monkeypatch, main_env):
     assert isinstance(client, Client)
     assert client.tracing_queue is None
     assert client.compressed_traces is None
+    # Nor a sampling rate from the shell: the client drops the feedback of a trace its rate
+    # leaves out without raising, and the row would be counted as written.
+    assert client.tracing_sample_rate == 1.0
     assert client.api_key == "langsmith-test-key"  # from Settings, passed explicitly
 
 
@@ -1178,5 +1181,7 @@ def test_limit_has_a_hard_maximum(monkeypatch, main_env, capsys):
 
     assert online.main(["--project", PROJECT, "--limit", "100"]) == 0
     assert "limit=100 mode=dry-run" in capsys.readouterr().out
-    assert wiring.clients == [{"api_key": "langsmith-test-key", "auto_batch_tracing": False}]
+    assert wiring.clients == [
+        {"api_key": "langsmith-test-key", "auto_batch_tracing": False, "tracing_sampling_rate": 1.0}
+    ]
     assert len(fake.queries) == 1
