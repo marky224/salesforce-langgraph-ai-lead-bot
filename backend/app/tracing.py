@@ -7,10 +7,10 @@ run's config callbacks (see ``server._run_config``). LangChain's callback
 manager only auto-adds an env-based tracer when no ``LangChainTracer`` is already
 present, so our masked tracer suppresses the un-masked env one.
 
-Masking is best-effort and covers run inputs and outputs only: emails, plus common
-North American and "+"-prefixed phone numbers. Not masked: 7-digit local numbers,
-international numbers without a leading "+" (e.g. "020 7946 0958"), and a run's
-error text, which LangSmith uploads as-is.
+Masking is best-effort and covers a run's inputs, outputs, metadata and error text:
+emails, plus common North American and "+"-prefixed phone numbers. Not masked:
+7-digit local numbers and international numbers without a leading "+" (e.g.
+"020 7946 0958").
 
 No new dependency: ``langsmith`` is already transitive via ``langchain-core``.
 """

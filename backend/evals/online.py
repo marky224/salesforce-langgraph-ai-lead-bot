@@ -20,8 +20,7 @@ What one score covers
     visitor message and one reply). Greetings, site answers and the fixed replies are
     not judged. Newest first; a turn that already has every key is skipped, so a second
     run over the same traces calls no judge and writes nothing. One run reads at most
-    1,000 node runs. It sends the listing no ``limit`` (LangSmith refuses one over 100)
-    and stops reading at the cap itself.
+    1,000 node runs: the listing comes a page at a time and reading stops at the cap.
 
 What the judge provider receives
     The judge prompt and two strings: ``Visitor: <message>\\nTARS: <reply>`` and the reply
@@ -66,12 +65,13 @@ What is written
     the bar (``calibration.is_validated``); under the bar the judge isn't called. Writes
     are synchronous: the client has no upload queue, so a failed write raises and stops
     the run. A write gets 3 attempts, not the client's default 10. How long a write that
-    keeps failing waits depends on how the server fails: an error answer (a 500 or a 404)
-    stops the run after about 3 seconds; a rate limit (429) after about 12 times the
-    server's Retry-After, or about 90 seconds when it sends none; a server that stops
-    answering after about 12 minutes, because the client's HTTP adapter retries each
-    attempt itself (4 tries, each up to the 60-second read timeout). The two code checks
-    are written before the judge is called, so a key that can't write costs no judge call.
+    keeps failing waits depends on how the server fails, because the client's HTTP
+    adapter makes up to 4 tries of each attempt: a 404 stops the run after about 3
+    seconds (the adapter doesn't repeat it), a 500 after about 13; a rate limit (429)
+    after about 12 times the server's Retry-After, or about 100 seconds when it sends
+    none; a server that stops answering after about 12 minutes (each try up to the
+    60-second read timeout). The two code checks are written before the judge is called,
+    so a key that can't write costs no judge call.
 
 Keys
     ``LANGSMITH_API_KEY`` always and ``ANTHROPIC_API_KEY`` with ``--write``, both through
@@ -108,11 +108,11 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from itertools import islice
 from typing import Any
 
 from langchain_core.callbacks import get_usage_metadata_callback
 from langsmith import Client
+from langsmith.utils import LangSmithNotFoundError
 
 # Make ``app`` / ``evals`` importable however this is invoked (mirrors run.py).
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -142,7 +142,7 @@ DEFAULT_SINCE_HOURS = 168
 SCAN_CAP = 1000  # most node runs one listing reads
 _FEEDBACK_READ_CHUNK = 50  # trace ids per feedback read
 # Attempts per feedback write. The client's default is 10, with a doubling sleep between
-# them: about 8.5 minutes of silence before a failing write raises, hours on a rate limit.
+# them: about 9 minutes of silence before a failing write raises, hours on a rate limit.
 _WRITE_ATTEMPTS = 3
 
 # The nodes whose reply TARS writes in its persona. One of them runs per chat turn.
@@ -162,9 +162,10 @@ _RUN_FILTER = (
     + ", ".join(f'eq(name, "{node}")' for node in CONVERSATIONAL_NODES)
     + "))"
 )
-# ``run_type`` is there because the client builds a ``Run`` from each row and that
-# schema requires it; ``tags`` and ``extra`` feed the local checks in ``_eligible_trace_ids``.
-_RUN_SELECT = ["id", "name", "run_type", "trace_id", "start_time", "end_time", "error", "extra", "tags"]
+# The v2 run calls return only the fields they are asked for. The node fields feed the
+# local checks in ``_eligible_trace_ids``, the root fields ``_parse_turn``.
+_NODE_FIELDS = ["ID", "NAME", "TRACE_ID", "START_TIME", "END_TIME", "ERROR", "METADATA", "TAGS"]
+_ROOT_FIELDS = ["ID", "INPUTS", "OUTPUTS", "ERROR"]
 
 # key -> (the check: True scores 1, the scorecard function it reports, the fixed comment)
 _CHECKS: dict[str, tuple[Callable[[str], bool], str, str]] = {
@@ -229,6 +230,31 @@ def _feedback_keys() -> list[str]:
     return keys
 
 
+async def _project_id(client: Any, project: str) -> str:
+    """The id of the project named ``project``: the v2 run calls take an id, not a name."""
+    async for found in client.sessions.list_v2(name=project):
+        if found.name == project:
+            return str(found.id)
+    raise LangSmithNotFoundError(f"Project {project} not found")
+
+
+async def _node_runs(client: Any, project_id: str, since: datetime) -> list[Any]:
+    """The project's conversational node runs since ``since``, at most ``SCAN_CAP`` of them."""
+    runs: list[Any] = []
+    # min_start_time is always sent: without it the v2 query covers the last day only.
+    async for run in client.runs.query(
+        project_ids=[project_id],
+        run_type="CHAIN",
+        min_start_time=since,
+        filter=_RUN_FILTER,
+        selects=_NODE_FIELDS,
+    ):
+        runs.append(run)
+        if len(runs) >= SCAN_CAP:
+            break
+    return runs
+
+
 def _eligible_trace_ids(runs: Sequence[Any]) -> list[str]:
     """
     Trace ids of the scoreable turns among the listed node runs, newest first.
@@ -241,7 +267,7 @@ def _eligible_trace_ids(runs: Sequence[Any]) -> list[str]:
     """
     by_trace: dict[str, list[Any]] = {}
     for run in sorted(runs, key=lambda r: r.start_time, reverse=True):
-        metadata = (run.extra or {}).get("metadata") or {}
+        metadata = run.metadata or {}
         if (
             run.name in CONVERSATIONAL_NODES
             and metadata.get("langgraph_node") == run.name
@@ -466,6 +492,7 @@ def _persona_source() -> dict[str, Any]:
 def _write_row(
     client: Any,
     tally: _Tally,
+    project_id: str,
     trace_id: str,
     key: str,
     score: float,
@@ -482,6 +509,7 @@ def _write_row(
     try:
         client.create_feedback(
             run_id=trace_id,
+            session_id=project_id,  # the run's project, which LangSmith now requires
             key=key,
             score=score,
             comment=comment,
@@ -517,7 +545,9 @@ async def _judge_score(judge: Any, turn: Turn, tally: _Tally) -> tuple[float | N
     return None, error
 
 
-async def _score_turn(client: Any, judge: Any, turn: Turn, missing: Sequence[str], tally: _Tally) -> bool:
+async def _score_turn(
+    client: Any, judge: Any, project_id: str, turn: Turn, missing: Sequence[str], tally: _Tally
+) -> bool:
     """
     Write this turn's missing rows and print its line. False when the judge failed twice.
 
@@ -530,7 +560,7 @@ async def _score_turn(client: Any, judge: Any, turn: Turn, missing: Sequence[str
         if key in missing:
             score = int(check(turn.reply))
             _write_row(
-                client, tally, turn.trace_id, key, score, comment,
+                client, tally, project_id, turn.trace_id, key, score, comment,
                 "api", {"evaluator": EVALUATOR, "check": check_name},
             )
             fields.append(f"{key}={score}")
@@ -543,7 +573,7 @@ async def _score_turn(client: Any, judge: Any, turn: Turn, missing: Sequence[str
             fields.append(f"{PERSONA_KEY}=error({error})")
         else:
             _write_row(
-                client, tally, turn.trace_id, PERSONA_KEY, persona, _persona_comment(),
+                client, tally, project_id, turn.trace_id, PERSONA_KEY, persona, _persona_comment(),
                 "model", _persona_source(),
             )
             fields.append(f"{PERSONA_KEY}={persona}")
@@ -578,21 +608,8 @@ async def run_online(
     )
 
     try:
-        # No ``limit`` argument: the client puts it in the query body as it is, and
-        # LangSmith answers 400 to one over 100. The client reads the listing a page at a
-        # time, so islice stops it at the cap.
-        runs = list(
-            islice(
-                client.list_runs(
-                    project_name=project,
-                    run_type="chain",
-                    start_time=now - timedelta(hours=since_hours),
-                    filter=_RUN_FILTER,
-                    select=_RUN_SELECT,
-                ),
-                SCAN_CAP,
-            )
-        )
+        project_id = await _project_id(client, project)
+        runs = await _node_runs(client, project_id, now - timedelta(hours=since_hours))
         eligible = _eligible_trace_ids(runs)
         existing = _existing_keys(client, eligible, keys)
         missing = {
@@ -601,7 +618,10 @@ async def run_online(
         }
         unscored = [trace_id for trace_id in eligible if missing[trace_id]]
         selected = unscored[:limit]
-        turns = [(trace_id, _parse_turn(trace_id, client.read_run(trace_id))) for trace_id in selected]
+        turns = []
+        for trace_id in selected:
+            root = await client.runs.retrieve(trace_id, project_id=project_id, selects=_ROOT_FIELDS)
+            turns.append((trace_id, _parse_turn(trace_id, root)))
     except Exception as exc:
         # The class only: a LangSmith error's text holds the URL and the response body,
         # and a schema error would quote the stored run.
@@ -633,7 +653,7 @@ async def run_online(
                 _out(f"trace {trace_id} unparsed")
                 continue
             try:
-                if not await _score_turn(client, judge, turn, missing[trace_id], tally):
+                if not await _score_turn(client, judge, project_id, turn, missing[trace_id], tally):
                     status = 1
             except _WriteFailed as failed:
                 _out(f"error: {failed} on a feedback write for trace {trace_id}; run stopped")
@@ -709,10 +729,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # The key is passed explicitly: a bare Client() reads only the process environment,
     # which a key set in .env never reaches. No upload queue, so a feedback write is a
-    # plain POST that raises when it fails.
+    # plain POST that raises when it fails. The sampling rate is fixed too: with one from
+    # the shell (LANGSMITH_TRACING_SAMPLING_RATE) the client skips the feedback of the
+    # traces it leaves out and doesn't raise, so an unsent row would count as written.
     client = Client(
         api_key=settings.langsmith_api_key.get_secret_value(),
         auto_batch_tracing=False,
+        tracing_sampling_rate=1.0,
     )
     judge = judges.persona_adherence_judge() if use_judge else None
     return asyncio.run(
