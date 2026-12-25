@@ -78,6 +78,11 @@
  */
 
 /**
+ * @typedef {Object} StartupText
+ * @property {(status: BackendStatus) => void} show
+ */
+
+/**
  * @typedef {Object} ChatWidgetApi
  * @property {() => void} init
  * @property {() => void} toggle
@@ -145,6 +150,11 @@ let mountPromise = null;
 let backendStatus = 'waking';
 /** Goes up with every new status source, so a slow check can't overwrite a newer result. */
 let statusTurn = 0;
+/**
+ * The startup text on screen, or null when the chat isn't loading.
+ * @type {StartupText | null}
+ */
+let startupText = null;
 
 // ---------------------------------------------------------------------------
 // Backend status (header label + loading message)
@@ -164,8 +174,9 @@ function showStatus(status) {
   if (tagline) {
     tagline.textContent = `${CONFIG.assistant.tagline} · ${STATUS_TEXT[status].label}`;
   }
-  const loading = document.getElementById('mm-chat-loading');
+  const loading = document.querySelector('#mm-chat-loading .mm-loading-text');
   if (loading) loading.textContent = STATUS_TEXT[status].loading;
+  if (startupText) startupText.show(status);
 }
 
 /**
@@ -204,6 +215,76 @@ async function checkStatus() {
   clearTimeout(slowTimer);
   clearTimeout(giveUpTimer);
   if (turn === statusTurn) showStatus(status);
+}
+
+// ---------------------------------------------------------------------------
+// Startup text (typed above the loading message until the greeting arrives)
+// ---------------------------------------------------------------------------
+
+/** For show only: the page can't see these parts start, it just types them while it waits. */
+const STARTUP_INTRO = [
+  `${CONFIG.assistant.name} STARTUP`,
+  'power ............ ok',
+  'antennas ......... ok',
+  'memory ........... ok',
+];
+
+/**
+ * These follow the backend's real status.
+ * @type {Record<BackendStatus, string[]>}
+ */
+const STARTUP_STATUS_LINES = {
+  waking: ['waking server ....'],
+  online: ['server ........... online', 'writing greeting ..'],
+  offline: ['server ........... offline'],
+};
+
+/**
+ * @param {HTMLElement} box
+ * @returns {StartupText}
+ */
+function createStartupText(box) {
+  const intro = [...STARTUP_INTRO];
+  /** @type {number[]} */
+  let timers = [];
+  /** @type {BackendStatus | null} */
+  let shown = null;
+
+  /** @param {string} text */
+  const addLine = (text) => {
+    const line = document.createElement('div');
+    line.className = 'mm-startup-line';
+    const typed = document.createElement('span');
+    typed.className = 'mm-startup-text';
+    typed.style.setProperty('--mm-chars', String(text.length));
+    typed.textContent = text;
+    line.append(typed);
+    box.append(line);
+  };
+
+  return {
+    show(status) {
+      if (status === shown) return;
+      shown = status;
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers = [];
+
+      // Slow while the server wakes (about 12 s), quick once its status is known.
+      const introGap = status === 'waking' ? 2200 : 250;
+      let delay = 0;
+      for (const text of intro) {
+        timers.push(window.setTimeout(() => {
+          intro.shift();
+          addLine(text);
+        }, delay));
+        delay += introGap;
+      }
+      for (const text of STARTUP_STATUS_LINES[status]) {
+        timers.push(window.setTimeout(() => addLine(text), delay));
+        delay += 1500;
+      }
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -358,8 +439,14 @@ async function mountChat() {
   // Without this the panel is blank until /chat/init returns.
   const loading = document.createElement('div');
   loading.id = 'mm-chat-loading';
-  loading.setAttribute('role', 'status');
+  // Screen readers get the message only, not each line as it is typed.
+  loading.innerHTML = `
+    <div class="mm-startup" aria-hidden="true"></div>
+    <div class="mm-loading-text" role="status"></div>
+  `;
   container.replaceChildren(loading);
+  const startupBox = /** @type {HTMLElement} */ (loading.querySelector('.mm-startup'));
+  startupText = createStartupText(startupBox);
   showStatus(backendStatus);
 
   const { createAiChat } = await import(
@@ -404,6 +491,7 @@ async function mountChat() {
     });
 
   loading.remove();
+  startupText = null;
   chatInstance.mount(container);
   isInitialised = true;
 }
