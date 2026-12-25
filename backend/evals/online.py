@@ -142,7 +142,7 @@ DEFAULT_SINCE_HOURS = 168
 SCAN_CAP = 1000  # most node runs one listing reads
 _FEEDBACK_READ_CHUNK = 50  # trace ids per feedback read
 # Attempts per feedback write. The client's default is 10, with a doubling sleep between
-# them: about 8.5 minutes of silence before a failing write raises, hours on a rate limit.
+# them: about 9 minutes of silence before a failing write raises, hours on a rate limit.
 _WRITE_ATTEMPTS = 3
 
 # The nodes whose reply TARS writes in its persona. One of them runs per chat turn.

@@ -981,8 +981,8 @@ def test_a_failed_write_stops_before_the_judge(error, capsys):
 )
 def test_a_write_that_keeps_failing_is_tried_3_times(status, error, longest_wait, monkeypatch, capsys):
     # langsmith's own retry loop runs here, on a real client whose HTTP session and sleeps
-    # are replaced. With the client's default of 10 attempts the same write sleeps for
-    # about 8.5 minutes before it raises, and for hours on a rate limit.
+    # are replaced. With the client's default of 10 attempts the same write takes about
+    # 9 minutes to raise, and hours on a rate limit.
     fake, judge = FakeLangSmith(), StubJudge()
     newest = fake.add_turn(minutes_ago=1)
     fake.add_turn(minutes_ago=2)
@@ -1000,6 +1000,7 @@ def test_a_write_that_keeps_failing_is_tried_3_times(status, error, longest_wait
         api_key="langsmith-test-key",
         api_url="https://langsmith.invalid",  # resolves nowhere, should the session stub ever be missed
         auto_batch_tracing=False,
+        tracing_sampling_rate=1.0,  # as main() builds it: a rate from the shell could skip the write
         info=ls_schemas.LangSmithInfo(),  # given here, or the client asks the server for it
     )
     monkeypatch.setattr(client.session, "request", _answer)
