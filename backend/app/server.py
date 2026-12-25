@@ -31,6 +31,7 @@ import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from typing import Any
+from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -142,11 +143,47 @@ _tracer: Any | None = None
 _trace_base: dict[str, Any] = {"metadata": {}, "tags": ["tars"]}
 
 
+# Streamed turns still running. Each runs in its own task, not in its response, so
+# a visitor who closes the page doesn't cancel it. The set keeps the tasks alive
+# (the event loop holds only weak references) and lets shutdown wait for them.
+_turns: set[asyncio.Task[None]] = set()
+
+# How long shutdown waits for them. Under the 30 seconds Azure Container Apps gives
+# a container to stop by default, which leaves time to upload their traces.
+SHUTDOWN_TURN_WAIT_SECONDS = 25.0
+
+# One lock per thread id, dropped once no turn holds or waits for it.
+_turn_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
 def _get_graph():
     """Return the compiled graph, raising if not initialised."""
     if _graph is None:
         raise RuntimeError("Graph not initialised — server startup failed.")
     return _graph
+
+
+def _turn_lock(thread_id: str) -> asyncio.Lock:
+    """
+    The lock a turn holds while it runs, so a thread runs one turn at a time.
+
+    A visitor whose connection dropped can send again while the first turn is
+    still saving the lead; side by side, the two would write it twice.
+    """
+    lock = _turn_locks.get(thread_id)
+    if lock is None:
+        lock = _turn_locks[thread_id] = asyncio.Lock()
+    return lock
+
+
+async def _finish_turns() -> None:
+    """Wait for the turns still running, up to ``SHUTDOWN_TURN_WAIT_SECONDS``."""
+    if not _turns:
+        return
+    logger.info("Waiting for %d running turn(s) before shutdown", len(_turns))
+    _, unfinished = await asyncio.wait(_turns, timeout=SHUTDOWN_TURN_WAIT_SECONDS)
+    if unfinished:
+        logger.warning("Shutting down with %d turn(s) unfinished", len(unfinished))
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +204,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     5. Compile the LangGraph with a checkpointer.
 
     On shutdown:
+    - Wait for the turns still running, while the checkpointer is open.
     - Cancel the site-index refresh.
     - Log a clean shutdown message.
     """
@@ -219,6 +257,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             logger.info("LangGraph compiled and ready")
 
             yield
+
+            await _finish_turns()
     finally:
         if site_index_task is not None:
             site_index_task.cancel()
@@ -368,7 +408,8 @@ async def chat(request: Request, payload: ChatRequest) -> ChatResponse:
 
     try:
         # Run the graph for one full turn
-        result = await graph.ainvoke(graph_input, config=config)
+        async with _turn_lock(thread_id):
+            result = await graph.ainvoke(graph_input, config=config)
     except Exception as err:
         logger.exception("Graph invocation failed for thread %s", thread_id)
         raise HTTPException(
@@ -422,6 +463,10 @@ async def chat_stream(request: Request, payload: ChatRequest) -> StreamingRespon
     reply is checked first and sent as a single ``token`` event.  The fixed
     replies of ``turn_cap``, ``error``, ``after_save`` and ``salesforce`` (the
     closing reply once the lead is saved; no LLM call) are sent the same way.
+
+    The turn runs in its own task and the response only relays its events, so a
+    visitor who closes the page mid-reply doesn't cancel it: a lead they had just
+    confirmed is still saved.
     """
     graph = _get_graph()
     thread_id = payload.thread_id or str(uuid.uuid4())
@@ -534,8 +579,36 @@ async def chat_stream(request: Request, payload: ChatRequest) -> StreamingRespon
             len(collected_reply),
         )
 
+    events: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def run_turn() -> None:
+        """Run the turn to its end, queueing its events, then ``None``."""
+        try:
+            async with _turn_lock(thread_id):
+                async for event in event_generator():
+                    events.put_nowait(event)
+        finally:
+            events.put_nowait(None)
+
+    turn = asyncio.create_task(run_turn())
+    _turns.add(turn)
+    turn.add_done_callback(_turns.discard)
+
+    async def relay() -> AsyncGenerator[str, None]:
+        """Send the turn's events to the visitor for as long as they are there."""
+        try:
+            while (event := await events.get()) is not None:
+                yield event
+            await turn  # already over: raises here what the turn raised, if anything
+        finally:
+            if not turn.done():
+                logger.info(
+                    "Visitor left before the reply finished, the turn goes on: thread=%s",
+                    thread_id,
+                )
+
     return StreamingResponse(
-        event_generator(),
+        relay(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
