@@ -2,7 +2,7 @@
 Offline tests for the online eval (``online.py``) — eval_recorded.
 
 No network, no key, no model call. LangSmith is ``FakeLangSmith``, an in-memory object
-with the four client calls the command makes, and the judge is ``StubJudge``, which
+with the five client calls the command makes, and the judge is ``StubJudge``, which
 returns a canned result and records what it was given. The live path (real LangSmith,
 real judge) is the command itself, run by hand.
 
@@ -16,9 +16,10 @@ Two things keep these tests honest:
   client's ``info`` property swallows the exception). ``no_env_keys`` replaces
   ``app.config.get_settings``, so no test reads a key from the shell or a ``.env``.
 
-One test goes a layer down: ``test_a_write_that_keeps_failing_is_tried_3_times`` writes
-through a real client whose HTTP session is replaced, so langsmith's own retry loop runs
-(and still nothing leaves the process).
+Two tests go a layer down, through a real client whose HTTP transport is replaced, so
+nothing leaves the process: ``test_a_write_that_keeps_failing_is_tried_3_times`` runs
+langsmith's own retry loop, and ``test_the_reads_use_the_v2_endpoints`` checks the
+requests a dry run sends.
 
 Rides the ``eval_recorded`` CI gate, like ``test_scorecard.py``.
 """
@@ -32,15 +33,19 @@ import os
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
+import httpx2
 import pytest
 import requests
 from langchain_core.messages import AIMessage, HumanMessage
 from langsmith import Client
 from langsmith import schemas as ls_schemas
 from langsmith import utils as ls_utils
+from langsmith._base_client import AsyncAPIClient
 from langsmith._internal._serde import dumps_json
+from langsmith.types.run import Run
 
 from app import config as app_config
 from app.config import Settings
@@ -52,6 +57,7 @@ pytestmark = pytest.mark.eval_recorded
 
 NOW = datetime(2026, 11, 18, 18, 0, tzinfo=UTC)
 PROJECT = "test-project"
+PROJECT_ID = "7d0b5a52-6c0e-4f0e-9d7e-3a4f8f1f2c11"
 ALL_KEYS = ["markdown_clean", "brevity_ok", "persona_adherence"]
 _TRACING_FLAGS = ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2", "LANGSMITH_TRACING_V2", "LANGCHAIN_TRACING")
 
@@ -61,8 +67,10 @@ MARKDOWN_COMMENT = (
 BREVITY_COMMENT = (
     "evals.online: scorecard.brevity_ok on TARS's reply. 1 = at most 5 sentences, 0 = more."
 )
-# langsmith's retry loop, kept here because ``no_live_calls`` replaces it in every test.
+# langsmith's two request methods, kept here because ``no_live_calls`` replaces them in
+# every test: the retry loop of the older calls, and the async one of the v2 calls.
 _REQUEST_WITH_RETRIES = Client.request_with_retries
+_ASYNC_REQUEST = AsyncAPIClient.request
 
 
 # ---------------------------------------------------------------------------
@@ -79,17 +87,52 @@ def _stored(value: Any, *, masked: bool = True) -> Any:
     return build_email_anonymizer()(data) if masked else data
 
 
+def _selected(run: Run, selects: list[str]) -> Run:
+    """The run with only the selected fields set, as the v2 calls return it."""
+    return run.model_copy(update={name: None for name in Run.model_fields if name.upper() not in selects})
+
+
+class _FakeSessions:
+    """``client.sessions``: the project lookup."""
+
+    async def list_v2(self, *, name: str) -> Any:
+        for project_id, found in ((str(uuid.uuid4()), f"{PROJECT}-old"), (PROJECT_ID, PROJECT)):
+            if name in found:  # looser than the server, which matches the exact name
+                yield SimpleNamespace(id=project_id, name=found)
+
+
+class _FakeRuns:
+    """``client.runs``: the listing and the read of one run."""
+
+    def __init__(self, fake: FakeLangSmith) -> None:
+        self._fake = fake
+
+    async def query(self, **kwargs: Any) -> Any:
+        """Every node run, handed over as it is asked for: the client pages lazily too."""
+        self._fake.queries.append(kwargs)
+        for run in self._fake.node_runs:
+            self._fake.runs_read += 1
+            yield _selected(run, kwargs["selects"])
+
+    async def retrieve(self, run_id: str, *, project_id: str, selects: list[str]) -> Run:
+        assert project_id == PROJECT_ID
+        self._fake.read_runs.append(run_id)
+        return _selected(self._fake.root_runs[run_id], selects)
+
+
 class FakeLangSmith:
-    """In-memory stand-in for the four LangSmith client calls the command makes."""
+    """In-memory stand-in for the five LangSmith client calls the command makes."""
 
     def __init__(self) -> None:
-        self.node_runs: list[ls_schemas.Run] = []
-        self.root_runs: dict[str, ls_schemas.Run] = {}
+        self.sessions = _FakeSessions()
+        self.runs = _FakeRuns(self)
+        self.node_runs: list[Run] = []
+        self.root_runs: dict[str, Run] = {}
         self.feedback: list[tuple[str, str]] = []  # (run id, key) of every row that exists
         self.created: list[dict[str, Any]] = []  # each create_feedback call, as it was given
         self.write_attempts = 0
         self.write_error: Exception | None = None
-        self.list_runs_calls: list[dict[str, Any]] = []
+        self.queries: list[dict[str, Any]] = []  # each runs.query call, as it was given
         self.runs_read = 0  # how many node runs the command took from a listing
         self.feedback_reads: list[int] = []  # how many trace ids each list_feedback call asked for
         self.read_runs: list[str] = []
@@ -109,16 +152,16 @@ class FakeLangSmith:
     ) -> None:
         started = NOW - timedelta(minutes=minutes_ago)
         self.node_runs.append(
-            ls_schemas.Run(
-                id=uuid.uuid4(),
+            Run(
+                id=str(uuid.uuid4()),
                 trace_id=trace_id,
                 name=node,
-                run_type="chain",
+                run_type="CHAIN",
                 start_time=started,
                 end_time=started + timedelta(seconds=2) if finished else None,
                 error=error,
                 tags=list(tags),
-                extra={"metadata": {"langgraph_node": langgraph_node or node}},
+                metadata={"langgraph_node": langgraph_node or node},
             )
         )
 
@@ -143,11 +186,11 @@ class FakeLangSmith:
             "stage": node,
             "lead_data": lead_data or {},
         }
-        self.root_runs[trace_id] = ls_schemas.Run(
+        self.root_runs[trace_id] = Run(
             id=trace_id,
             trace_id=trace_id,
             name="LangGraph",
-            run_type="chain",
+            run_type="CHAIN",
             start_time=NOW,
             end_time=NOW,
             error=root_error,
@@ -159,16 +202,6 @@ class FakeLangSmith:
 
     # --- the client calls ---
 
-    def list_runs(self, **kwargs: Any) -> Any:
-        self.list_runs_calls.append(kwargs)
-        return self._one_at_a_time()
-
-    def _one_at_a_time(self) -> Any:
-        """Every node run, handed over as it is asked for: the client pages lazily too."""
-        for run in self.node_runs:
-            self.runs_read += 1
-            yield run
-
     def list_feedback(self, *, run_ids: list[str], feedback_key: list[str]) -> Any:
         self.feedback_reads.append(len(run_ids))
         return [
@@ -178,10 +211,6 @@ class FakeLangSmith:
             for run_id, key in self.feedback
             if run_id in run_ids and key in feedback_key
         ]
-
-    def read_run(self, run_id: str) -> ls_schemas.Run:
-        self.read_runs.append(str(run_id))
-        return self.root_runs[str(run_id)]
 
     def create_feedback(self, run_id: Any = None, key: str = "unnamed", **kwargs: Any) -> None:
         self.write_attempts += 1
@@ -243,11 +272,16 @@ def no_live_calls(monkeypatch):
         calls.append(f"LangSmith {method} {pathname}")
         raise ConnectionError("the online eval tests never call LangSmith")
 
+    async def _async_request(self, _cast_to, options, **_kwargs):
+        calls.append(f"LangSmith {options.method} {options.url}")
+        raise ConnectionError("the online eval tests never call LangSmith")
+
     def _build_judge_llm(*_args, **_kwargs):
         calls.append("judges.build_judge_llm")
         raise RuntimeError("the online eval tests never build the judge model")
 
     monkeypatch.setattr(Client, "request_with_retries", _request)
+    monkeypatch.setattr(AsyncAPIClient, "request", _async_request)
     monkeypatch.setattr(judges, "build_judge_llm", _build_judge_llm)
     yield
     assert not calls, f"the test made a live call: {calls}"
@@ -336,17 +370,13 @@ def test_selects_only_conversational_turns(capsys):
         in out
     )
 
-    (query,) = fake.list_runs_calls
-    assert query["project_name"] == PROJECT
-    assert query["run_type"] == "chain"
-    assert query["start_time"] == NOW - timedelta(hours=168)
+    (query,) = fake.queries
+    assert query["project_ids"] == [PROJECT_ID]
+    assert query["run_type"] == "CHAIN"
+    assert query["min_start_time"] == NOW - timedelta(hours=168)
     assert query["filter"] == (
         'and(has(tags, "tars"), or(eq(name, "discovery"), eq(name, "qualification"), '
         'eq(name, "objection_handling"), eq(name, "lead_capture"), eq(name, "confirmation")))'
-    )
-    # Every field the local checks read, and the ones langsmith's Run schema requires.
-    assert {"id", "name", "run_type", "trace_id", "start_time", "end_time", "error", "extra", "tags"} <= set(
-        query["select"]
     )
 
 
@@ -407,16 +437,70 @@ def test_the_scan_cap_is_reported(monkeypatch, capsys):
     assert fake.runs_read == 3  # the command stops reading there: the fake held 5
 
 
-def test_the_listing_sends_no_limit():
-    # LangSmith answers 400 to a /runs/query limit over 100 and the client sends the
-    # argument as it is, so the command sends none and applies the scan cap itself.
+def test_the_reads_use_the_v2_endpoints(monkeypatch, capsys):
+    # LangSmith turns the v1 run endpoints off on 2027-02-15. A real client runs here with
+    # its two transports replaced, so a call that went back to v1 would show up.
+    fake = FakeLangSmith()
+    trace_id = fake.add_turn()
+    sent: list[tuple[str, str]] = []
+    bodies: list[dict[str, Any]] = []
+
+    async def _send(_self, request, **_kwargs):
+        path = request.url.path
+        sent.append((request.method, path))
+        if path == "/api/v2/sessions":
+            answer: Any = {"items": [{"id": PROJECT_ID, "name": PROJECT}], "next_cursor": None}
+        elif path == "/api/v2/runs/query":
+            bodies.append(json.loads(request.content))
+            answer = {"items": [run.to_dict(mode="json") for run in fake.node_runs], "next_cursor": None}
+        else:
+            answer = fake.root_runs[trace_id].to_dict(mode="json")
+        return httpx2.Response(200, json=answer, request=request)
+
+    def _feedback(_self, method, pathname, **_kwargs):
+        sent.append((method, pathname))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"[]"
+        return response
+
+    monkeypatch.setattr(AsyncAPIClient, "request", _ASYNC_REQUEST)
+    monkeypatch.setattr(httpx2.AsyncClient, "send", _send)
+    monkeypatch.setattr(Client, "request_with_retries", _feedback)
+    client = Client(
+        api_key="langsmith-test-key",
+        api_url="https://langsmith.invalid",  # resolves nowhere, should a stub ever be missed
+        auto_batch_tracing=False,
+        info=ls_schemas.LangSmithInfo(version="0.19.0"),  # given here, or the client asks for it
+    )
+
+    assert _run(client) == 0
+
+    assert "eligible=1 already_scored=0 selected=1 remaining=0 unparsed=0" in capsys.readouterr().out
+    assert sent == [
+        ("GET", "/api/v2/sessions"),
+        ("POST", "/api/v2/runs/query"),
+        ("GET", "/feedback"),
+        ("GET", f"/api/v2/runs/{trace_id}"),
+    ]
+    (body,) = bodies
+    assert body["project_ids"] == [PROJECT_ID]
+    assert datetime.fromisoformat(body["min_start_time"]) == NOW - timedelta(hours=168)
+
+
+def test_an_unknown_project_exits_2(capsys):
     fake = FakeLangSmith()
     fake.add_turn()
 
-    assert _run(fake) == 0
+    status = asyncio.run(
+        online.run_online(
+            fake, None, project="no-such-project", limit=20, since_hours=168, write=False, now=NOW
+        )
+    )
 
-    (query,) = fake.list_runs_calls
-    assert "limit" not in query
+    assert status == 2
+    assert "error: LangSmithNotFoundError while listing or reading LangSmith" in capsys.readouterr().out
+    assert fake.queries == []
 
 
 # ---------------------------------------------------------------------------
@@ -788,7 +872,8 @@ def test_feedback_holds_no_visitor_text_and_no_judge_reasoning(capsys):
     }
     for row in fake.created:  # no value, correction or extra: nothing free-form is sent
         assert set(row) == {
-            "run_id", "key", "score", "comment", "feedback_source_type", "source_info", "stop_after_attempt",
+            "run_id", "session_id", "key", "score", "comment", "feedback_source_type", "source_info",
+            "stop_after_attempt",
         }
     everything = json.dumps(fake.created, default=str) + out
     for words in ("forklift", "night shift", "double-booking", "mocked", "sarcasm", "Bold"):
@@ -943,6 +1028,7 @@ def test_feedback_goes_to_the_root_run_synchronously(monkeypatch, main_env):
     # run_id is the trace id (the root run's id) and there is no trace_id argument: with
     # one, a client that has an upload queue only queues the row and a failure can't raise.
     assert [row["run_id"] for row in fake.created] == [trace_id] * 3
+    assert [row["session_id"] for row in fake.created] == [PROJECT_ID] * 3
     assert all("trace_id" not in row for row in fake.created)
     assert [(row["key"], row["feedback_source_type"]) for row in fake.created] == [
         ("markdown_clean", "api"),
@@ -994,7 +1080,7 @@ def test_an_unparsed_turn_is_counted_and_exits_1(write, capsys):
     assert len(judge.calls) == (1 if write else 0)
 
 
-@pytest.mark.parametrize("call", ["list_runs", "list_feedback", "read_run"])
+@pytest.mark.parametrize("call", ["sessions.list_v2", "runs.query", "list_feedback", "runs.retrieve"])
 def test_a_langsmith_error_while_listing_or_reading_exits_2(call, monkeypatch, capsys):
     fake, judge = FakeLangSmith(), StubJudge()
     fake.add_turn()
@@ -1004,7 +1090,8 @@ def test_a_langsmith_error_while_listing_or_reading_exits_2(call, monkeypatch, c
             "Authentication failed for /runs/query. HTTPError('401 Client Error: Unauthorized')"
         )
 
-    monkeypatch.setattr(fake, call, _refuse)
+    owner, _, method = call.rpartition(".")
+    monkeypatch.setattr(getattr(fake, owner) if owner else fake, method, _refuse)
 
     assert _run(fake, judge, write=True) == 2
     out = capsys.readouterr().out
@@ -1087,9 +1174,9 @@ def test_limit_has_a_hard_maximum(monkeypatch, main_env, capsys):
         assert online.main(["--project", PROJECT, "--limit", refused]) == 2
         assert "error: --limit must be between 1 and 100" in capsys.readouterr().out
     assert wiring.clients == []  # refused before any LangSmith call
-    assert fake.list_runs_calls == []
+    assert fake.queries == []
 
     assert online.main(["--project", PROJECT, "--limit", "100"]) == 0
     assert "limit=100 mode=dry-run" in capsys.readouterr().out
     assert wiring.clients == [{"api_key": "langsmith-test-key", "auto_batch_tracing": False}]
-    assert len(fake.list_runs_calls) == 1
+    assert len(fake.queries) == 1
