@@ -4,9 +4,6 @@
  *
  * Test leads use LeadSource 'Other', so the record-triggered Flow (which only
  * picks up 'Web Chat' leads) never starts and no agent runs during a test.
- *
- * Not asserted: which Opportunity the $10K-$50K and $50K-$100K budget ranges
- * lead to. That rule is still being decided.
  */
 @isTest
 private class ProcessWebChatLeadTest {
@@ -63,6 +60,10 @@ private class ProcessWebChatLeadTest {
     private static Task emailDraft(Id leadId) {
         return [SELECT Subject, Description, Type, ActivityDate
                 FROM Task WHERE WhoId = :leadId AND Status = 'Completed'];
+    }
+
+    private static Decimal amountOf(ProcessWebChatLead.ProcessResult result) {
+        return [SELECT Amount FROM Opportunity WHERE Id = :result.opportunityId].Amount;
     }
 
     private static Integer opportunityCount(String key) {
@@ -231,6 +232,27 @@ private class ProcessWebChatLeadTest {
         assertSucceeded(missingResult);
         System.assertEquals(false, missingResult.opportunityCreated);
         System.assertEquals(0, opportunityCount('Smallbudget') + opportunityCount('Nobudget'));
+    }
+
+    @isTest
+    static void opportunityNeedsABudgetOf50K() {
+        Lead below = newLead('Tentofifty', '$10K-$50K', 'Immediate');
+        Lead middle = newLead('Fiftytohundred', '$50K-$100K', 'Immediate');
+        Lead top = newLead('Overhundred', '$100K+', 'Immediate');
+        insert new List<Lead>{ below, middle, top };
+
+        Test.startTest();
+        ProcessWebChatLead.ProcessResult belowResult = process(below.Id, 90);
+        ProcessWebChatLead.ProcessResult middleResult = process(middle.Id, 90);
+        ProcessWebChatLead.ProcessResult topResult = process(top.Id, 90);
+        Test.stopTest();
+
+        assertSucceeded(belowResult);
+        System.assertEquals(false, belowResult.opportunityCreated);
+        System.assert(belowResult.summary.contains('budget below 50K'), belowResult.summary);
+        System.assertEquals(0, opportunityCount('Tentofifty'));
+        System.assertEquals(75000, amountOf(middleResult));
+        System.assertEquals(150000, amountOf(topResult));
     }
 
     @isTest
