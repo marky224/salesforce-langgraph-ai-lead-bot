@@ -148,8 +148,10 @@ _trace_base: dict[str, Any] = {"metadata": {}, "tags": ["tars"]}
 # (the event loop holds only weak references) and lets shutdown wait for them.
 _turns: set[asyncio.Task[None]] = set()
 
-# How long shutdown waits for them. Under the 30 seconds Azure Container Apps gives
-# a container to stop by default, which leaves time to upload their traces.
+# How long shutdown waits for them. Azure Container Apps kills a container 30 seconds
+# after asking it to stop. uvicorn first waits for the visitors still connected (these
+# turns run on meanwhile), so after a long wait there the kill can come before this one
+# ends: then the "unfinished" warning and the last traces are lost.
 SHUTDOWN_TURN_WAIT_SECONDS = 25.0
 
 # One lock per thread id, dropped once no turn holds or waits for it.

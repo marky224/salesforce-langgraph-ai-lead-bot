@@ -1008,6 +1008,16 @@ def held_save(monkeypatch):
         held.release.set()
 
 
+@pytest.fixture
+def info_lines(client, monkeypatch) -> list[str]:
+    """The server's INFO lines from here on (the tests' LOG_LEVEL would drop them)."""
+    from app import server
+
+    lines: list[str] = []
+    monkeypatch.setattr(server.logger, "info", lambda msg, *args: lines.append(msg % args))
+    return lines
+
+
 def _thread_at_confirmation(client, ip: str) -> str:
     from app import server
     from app.models.schemas import ConversationStage
@@ -1072,7 +1082,7 @@ def _confirm_then_leave(client, ip: str, thread_id: str, held: _HeldStep) -> Non
         ("salesforce", "203.0.113.72"),
     ],
 )
-def test_a_lead_is_saved_when_the_visitor_leaves_mid_save(client, held_save, step, ip):
+def test_a_lead_is_saved_when_the_visitor_leaves_mid_save(client, held_save, info_lines, step, ip):
     from app import server
 
     held, sf = held_save(step)
@@ -1087,12 +1097,25 @@ def test_a_lead_is_saved_when_the_visitor_leaves_mid_save(client, held_save, ste
     assert _wait_for(_saved, timeout=2), f"left during {step}: the lead was not saved"
     sf.Lead.create.assert_called_once()
     sf.Task.create.assert_called_once()
+    [line] = [text for text in info_lines if text.startswith("Visitor left")]
+    assert line.endswith(f"thread={thread_id}")
 
 
-def test_a_resent_yes_waits_for_the_turn_left_running_and_writes_no_second_lead(client, held_save):
+def test_a_visitor_who_stays_is_not_logged_as_gone(client, info_lines):
+    resp = _confirm_lead(client, "203.0.113.76", _saving_sf())
+
+    assert _parse_sse(resp.text)[-1]["is_complete"] is True
+    assert not [text for text in info_lines if text.startswith("Visitor left")]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "ip"), [("/chat/stream", "203.0.113.73"), ("/chat", "203.0.113.77")]
+)
+def test_a_resent_yes_waits_for_the_turn_left_running_and_writes_no_second_lead(
+    client, held_save, endpoint, ip
+):
     from app.graph.nodes import after_save_node
 
-    ip = "203.0.113.73"
     held, sf = held_save("scoring")
     thread_id = _thread_at_confirmation(client, ip)
     _confirm_then_leave(client, ip, thread_id, held)
@@ -1101,7 +1124,7 @@ def test_a_resent_yes_waits_for_the_turn_left_running_and_writes_no_second_lead(
     resend = threading.Thread(
         target=lambda: responses.append(
             client.post(
-                "/chat/stream",
+                endpoint,
                 json={"message": "Yes, that's correct", "thread_id": thread_id},
                 headers={"X-Forwarded-For": ip},
             )
@@ -1117,7 +1140,9 @@ def test_a_resent_yes_waits_for_the_turn_left_running_and_writes_no_second_lead(
     sf.Task.create.assert_called_once()
     assert not side_by_side
     reply = asyncio.run(after_save_node({"lead_data": CONFIRMED_LEAD}))["messages"][0].content
-    assert _parse_sse(responses[0].text)[0] == {"token": reply}
+    [resp] = responses
+    sent = resp.json()["reply"] if endpoint == "/chat" else _parse_sse(resp.text)[0]["token"]
+    assert sent == reply
 
 
 def test_shutdown_waits_for_a_turn_the_visitor_left(lifespan_env, held_save):
