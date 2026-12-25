@@ -955,6 +955,48 @@ def test_chat_stream_after_a_saved_lead_replies_once_and_writes_nothing(client):
 
 
 # ---------------------------------------------------------------------------
+# A Salesforce write that times out after Salesforce stored the Lead
+# ---------------------------------------------------------------------------
+
+
+def test_a_lead_stored_before_the_timeout_is_not_written_twice(client):
+    """The timed-out turn raises the alert line; the next message finds that Lead by its email."""
+    import requests
+
+    ip = "203.0.113.78"
+    sf = _saving_sf()
+
+    def _store_then_time_out(_payload):
+        sf.query.return_value = {"records": [{"Id": "00Q000TEST00001"}]}
+        raise requests.exceptions.ReadTimeout("Read timed out. (read timeout=30.0)")
+
+    sf.Lead.create.side_effect = _store_then_time_out
+    capture = _Capture()
+    nodes_logger = logging.getLogger("app.graph.nodes")
+    nodes_logger.addHandler(capture)
+    try:
+        first = _parse_sse(_confirm_lead(client, ip, sf).text)[-1]
+    finally:
+        nodes_logger.removeHandler(capture)
+    assert first["is_complete"] is False
+    assert [r for r in capture.records if r.getMessage() == "Salesforce integration failed"]
+
+    _counting_llm()
+    with patch("app.tools.salesforce._get_sf_client", return_value=sf):
+        resp = client.post(
+            "/chat/stream",
+            json={"message": "Did that go through?", "thread_id": first["thread_id"]},
+            headers={"X-Forwarded-For": ip},
+        )
+
+    done = _parse_sse(resp.text)[-1]
+    assert done["is_complete"] is True
+    assert done["lead_id"] == "00Q000TEST00001"
+    sf.Lead.create.assert_called_once()
+    sf.Task.create.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
 # A visitor who closes the page mid-reply: the turn still runs to its end
 # ---------------------------------------------------------------------------
 # Closing the page drops the /chat/stream connection. TestClient always reads a
