@@ -955,6 +955,231 @@ def test_chat_stream_after_a_saved_lead_replies_once_and_writes_nothing(client):
 
 
 # ---------------------------------------------------------------------------
+# A visitor who closes the page mid-reply: the turn still runs to its end
+# ---------------------------------------------------------------------------
+# Closing the page drops the /chat/stream connection. TestClient always reads a
+# response to its end, so these tests call the app over raw ASGI and send
+# http.disconnect while one step of the save turn is held.
+
+
+class _HeldStep:
+    """Holds one step of the turn (an LLM call's node, or the Lead write) until released."""
+
+    def __init__(self, step: str):
+        self.step = step
+        self.reached = threading.Event()
+        self.release = threading.Event()
+        self.llm_calls: list[str] = []
+
+    async def invoke_llm(self, system_prompt: str, messages: list, *, node: str) -> str:
+        self.llm_calls.append(node)
+        if node == self.step:
+            self.reached.set()
+            while not self.release.is_set():
+                await asyncio.sleep(0.01)
+        return "{}"
+
+    def create_lead(self, *_args, **_kwargs) -> dict:
+        # simple-salesforce is synchronous: the app calls it in a worker thread.
+        if self.step == "salesforce":
+            self.reached.set()
+            self.release.wait(5)
+        return {"success": True, "id": "00Q000TEST00001"}
+
+
+@pytest.fixture
+def held_save(monkeypatch):
+    """Build a held step plus the fake Salesforce it writes to; released on teardown."""
+    from app.graph import nodes
+
+    held_steps: list[_HeldStep] = []
+
+    def _hold(step: str) -> tuple[_HeldStep, MagicMock]:
+        held = _HeldStep(step)
+        held_steps.append(held)
+        sf = _saving_sf()
+        sf.Lead.create.side_effect = held.create_lead
+        monkeypatch.setattr(nodes, "_invoke_llm", held.invoke_llm)
+        monkeypatch.setattr("app.tools.salesforce._get_sf_client", lambda: sf)
+        return held, sf
+
+    yield _hold
+    for held in held_steps:
+        held.release.set()
+
+
+@pytest.fixture
+def info_lines(client, monkeypatch) -> list[str]:
+    """The server's INFO lines from here on (the tests' LOG_LEVEL would drop them)."""
+    from app import server
+
+    lines: list[str] = []
+    monkeypatch.setattr(server.logger, "info", lambda msg, *args: lines.append(msg % args))
+    return lines
+
+
+def _thread_at_confirmation(client, ip: str) -> str:
+    from app import server
+    from app.models.schemas import ConversationStage
+
+    thread_id = client.post("/chat/init", headers={"X-Forwarded-For": ip}).json()["thread_id"]
+    server._graph.update_state(
+        {"configurable": {"thread_id": thread_id}},
+        {
+            "stage": ConversationStage.CONFIRMATION,
+            "lead_data": CONFIRMED_LEAD,
+            "messages": [AIMessage(content=CONFIRMATION)],
+        },
+        as_node="greeting",
+    )
+    return thread_id
+
+
+def _confirm_then_leave(client, ip: str, thread_id: str, held: _HeldStep) -> None:
+    """Send the visitor's "yes" and close the connection once the held step is reached."""
+    from app import server
+
+    body = json.dumps({"message": "Yes, that's correct", "thread_id": thread_id}).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/chat/stream",
+        "raw_path": b"/chat/stream",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"x-forwarded-for", ip.encode())],
+        "client": ("testclient", 50000),
+        "server": ("testserver", 80),
+    }
+
+    async def _request() -> None:
+        incoming = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def _receive() -> dict:
+            if incoming:
+                return incoming.pop()
+            while not held.reached.is_set():
+                await asyncio.sleep(0.01)
+            return {"type": "http.disconnect"}
+
+        async def _send(_message) -> None:
+            pass
+
+        await asyncio.wait_for(server.app(scope, _receive, _send), timeout=5)
+
+    client.portal.call(_request)
+    assert held.reached.is_set()  # the visitor left during the step, not before it
+
+
+@pytest.mark.parametrize(
+    ("step", "ip"),
+    [
+        ("extraction", "203.0.113.70"),
+        ("scoring", "203.0.113.71"),
+        ("salesforce", "203.0.113.72"),
+    ],
+)
+def test_a_lead_is_saved_when_the_visitor_leaves_mid_save(client, held_save, info_lines, step, ip):
+    from app import server
+
+    held, sf = held_save(step)
+    thread_id = _thread_at_confirmation(client, ip)
+    _confirm_then_leave(client, ip, thread_id, held)
+    held.release.set()
+
+    def _saved() -> bool:
+        state = server._graph.get_state({"configurable": {"thread_id": thread_id}})
+        return bool(state.values.get("salesforce_task_id"))
+
+    assert _wait_for(_saved, timeout=2), f"left during {step}: the lead was not saved"
+    sf.Lead.create.assert_called_once()
+    sf.Task.create.assert_called_once()
+    [line] = [text for text in info_lines if text.startswith("Visitor left")]
+    assert line.endswith(f"thread={thread_id}")
+
+
+def test_a_visitor_who_stays_is_not_logged_as_gone(client, info_lines):
+    resp = _confirm_lead(client, "203.0.113.76", _saving_sf())
+
+    assert _parse_sse(resp.text)[-1]["is_complete"] is True
+    assert not [text for text in info_lines if text.startswith("Visitor left")]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "ip"), [("/chat/stream", "203.0.113.73"), ("/chat", "203.0.113.77")]
+)
+def test_a_resent_yes_waits_for_the_turn_left_running_and_writes_no_second_lead(
+    client, held_save, endpoint, ip
+):
+    from app.graph.nodes import after_save_node
+
+    held, sf = held_save("scoring")
+    thread_id = _thread_at_confirmation(client, ip)
+    _confirm_then_leave(client, ip, thread_id, held)
+
+    responses = []
+    resend = threading.Thread(
+        target=lambda: responses.append(
+            client.post(
+                endpoint,
+                json={"message": "Yes, that's correct", "thread_id": thread_id},
+                headers={"X-Forwarded-For": ip},
+            )
+        )
+    )
+    resend.start()
+    # Give the second turn the time to catch up with the first one, if it can.
+    side_by_side = _wait_for(lambda: held.llm_calls.count("scoring") > 1, timeout=0.5)
+    held.release.set()
+    resend.join(timeout=5)
+
+    sf.Lead.create.assert_called_once()
+    sf.Task.create.assert_called_once()
+    assert not side_by_side
+    reply = asyncio.run(after_save_node({"lead_data": CONFIRMED_LEAD}))["messages"][0].content
+    [resp] = responses
+    sent = resp.json()["reply"] if endpoint == "/chat" else _parse_sse(resp.text)[0]["token"]
+    assert sent == reply
+
+
+def test_shutdown_waits_for_a_turn_the_visitor_left(lifespan_env, held_save):
+    server, _ = lifespan_env
+    ip = "203.0.113.74"
+    held, sf = held_save("scoring")
+
+    with TestClient(server.app) as test_client:
+        thread_id = _thread_at_confirmation(test_client, ip)
+        _confirm_then_leave(test_client, ip, thread_id, held)
+        threading.Timer(0.3, held.release.set).start()  # after shutdown has begun
+
+    sf.Lead.create.assert_called_once()
+    sf.Task.create.assert_called_once()
+
+
+def test_shutdown_gives_up_on_a_turn_that_does_not_finish(lifespan_env, held_save, monkeypatch):
+    server, _ = lifespan_env
+    monkeypatch.setattr(server, "SHUTDOWN_TURN_WAIT_SECONDS", 0.1)
+    ip = "203.0.113.75"
+    held, sf = held_save("scoring")
+
+    # Its own handler: configure_logging replaces the root handlers caplog reads from.
+    capture = _Capture()
+    server.logger.addHandler(capture)
+    try:
+        with TestClient(server.app) as test_client:
+            thread_id = _thread_at_confirmation(test_client, ip)
+            _confirm_then_leave(test_client, ip, thread_id, held)
+    finally:
+        server.logger.removeHandler(capture)
+
+    sf.Lead.create.assert_not_called()
+    assert "Shutting down with 1 turn(s) unfinished" in [r.getMessage() for r in capture.records]
+
+
+# ---------------------------------------------------------------------------
 # No visitor email, phone or message text in the log
 # ---------------------------------------------------------------------------
 # The log goes to stdout and from there to Log Analytics, so a turn's lines, from
