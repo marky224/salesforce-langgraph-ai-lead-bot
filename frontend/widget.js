@@ -230,13 +230,14 @@ const STARTUP_INTRO = [
 ];
 
 /**
- * These follow the backend's real status.
+ * These follow the backend's real status. Offline names the chat, not the server: it also
+ * shows when the chat library can't load while the server is up.
  * @type {Record<BackendStatus, string[]>}
  */
 const STARTUP_STATUS_LINES = {
   waking: ['waking server ....'],
   online: ['server ........... online', 'writing greeting ..'],
-  offline: ['server ........... offline'],
+  offline: ['chat ............. offline'],
 };
 
 /**
@@ -291,7 +292,7 @@ function createStartupText(box) {
     }
   };
 
-  // No server line until this open's check answers or runs slow.
+  // No status line until this open's check answers or runs slow, or the chat fails to load.
   play([], false);
 
   return {
