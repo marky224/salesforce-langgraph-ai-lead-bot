@@ -227,6 +227,6 @@ pie title Lead Score Breakdown (100 points max)
 
 | Priority | Score Range | Follow-up Actions |
 |---|---|---|
-| **High** | 70-100 | 3 tasks + email + opportunity (if budget ≥ $50K) |
+| **High** | 70-100 | 3 tasks + email + opportunity (if score ≥ 80 and budget ≥ $50K) |
 | **Medium** | 40-69 | 2 tasks + email |
 | **Low** | 0-39 | 1 nurture task |

@@ -182,12 +182,11 @@ public with sharing class ProcessWebChatLead {
 
                 // STEP 4: Create Opportunity (Conditional)
                 Boolean qualifiesForOpp = scoreInt >= 80
-                    && budgetRange != null
-                    && (budgetRange.contains('50K') || budgetRange.contains('100K'));
+                    && (budgetRange == '$50K-$100K' || budgetRange == '$100K+');
 
                 if (qualifiesForOpp) {
                     Decimal amount = 75000;
-                    if (budgetRange.contains('100K')) { amount = 150000; }
+                    if (budgetRange == '$100K+') { amount = 150000; }
 
                     Integer monthsToAdd = 3;
                     if (leadRecord.Timeline__c != null) {
