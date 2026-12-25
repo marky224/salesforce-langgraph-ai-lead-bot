@@ -78,6 +78,11 @@
  */
 
 /**
+ * @typedef {Object} StartupText
+ * @property {(status: BackendStatus) => void} show
+ */
+
+/**
  * @typedef {Object} ChatWidgetApi
  * @property {() => void} init
  * @property {() => void} toggle
@@ -145,6 +150,11 @@ let mountPromise = null;
 let backendStatus = 'waking';
 /** Goes up with every new status source, so a slow check can't overwrite a newer result. */
 let statusTurn = 0;
+/**
+ * The startup text on screen, or null when the chat isn't loading.
+ * @type {StartupText | null}
+ */
+let startupText = null;
 
 // ---------------------------------------------------------------------------
 // Backend status (header label + loading message)
@@ -164,8 +174,9 @@ function showStatus(status) {
   if (tagline) {
     tagline.textContent = `${CONFIG.assistant.tagline} · ${STATUS_TEXT[status].label}`;
   }
-  const loading = document.getElementById('mm-chat-loading');
+  const loading = document.querySelector('#mm-chat-loading .mm-loading-text');
   if (loading) loading.textContent = STATUS_TEXT[status].loading;
+  if (startupText) startupText.show(status);
 }
 
 /**
@@ -204,6 +215,94 @@ async function checkStatus() {
   clearTimeout(slowTimer);
   clearTimeout(giveUpTimer);
   if (turn === statusTurn) showStatus(status);
+}
+
+// ---------------------------------------------------------------------------
+// Startup text (typed above the loading message until the greeting arrives)
+// ---------------------------------------------------------------------------
+
+/** For show only: the page can't see these parts start, it just types them while it waits. */
+const STARTUP_INTRO = [
+  `${CONFIG.assistant.name} STARTUP`,
+  'power ............ ok',
+  'antennas ......... ok',
+  'memory ........... ok',
+];
+
+/**
+ * These follow the backend's real status. Offline names the chat, not the server: it also
+ * shows when the chat library can't load while the server is up.
+ * @type {Record<BackendStatus, string[]>}
+ */
+const STARTUP_STATUS_LINES = {
+  waking: ['waking server ....'],
+  online: ['server ........... online', 'writing greeting ..'],
+  offline: ['chat ............. offline'],
+};
+
+/**
+ * @param {HTMLElement} box
+ * @returns {StartupText}
+ */
+function createStartupText(box) {
+  const intro = [...STARTUP_INTRO];
+  /** @type {number[]} */
+  let timers = [];
+  /** @type {BackendStatus | null} */
+  let shown = null;
+  /** When the newest line is fully typed, so the next one doesn't type over it. */
+  let typedAt = 0;
+
+  /**
+   * @param {string} text
+   * @param {number} charMs
+   */
+  const addLine = (text, charMs) => {
+    typedAt = performance.now() + text.length * charMs;
+    const line = document.createElement('div');
+    line.className = 'mm-startup-line';
+    const typed = document.createElement('span');
+    typed.className = 'mm-startup-text';
+    typed.style.setProperty('--mm-chars', String(text.length));
+    typed.style.setProperty('--mm-char-ms', `${charMs}ms`);
+    typed.textContent = text;
+    line.append(typed);
+    box.append(line);
+  };
+
+  /**
+   * Type the intro lines still left, then `statusLines`.
+   * @param {string[]} statusLines
+   * @param {boolean} quick
+   */
+  const play = (statusLines, quick) => {
+    timers.forEach((timer) => window.clearTimeout(timer));
+    timers = [];
+    let delay = Math.max(0, typedAt - performance.now());
+    for (const text of intro) {
+      timers.push(window.setTimeout(() => {
+        intro.shift();
+        addLine(text, quick ? 10 : 38);
+      }, delay));
+      delay += quick ? 250 : 2200;
+    }
+    for (const text of statusLines) {
+      timers.push(window.setTimeout(() => addLine(text, 38), delay));
+      delay += 1500;
+    }
+  };
+
+  // No status line until this open's check answers or runs slow, or the chat fails to load.
+  play([], false);
+
+  return {
+    show(status) {
+      if (status === shown) return;
+      shown = status;
+      // Slow while the server wakes (about 12 s), quick once it has answered.
+      play(STARTUP_STATUS_LINES[status], status !== 'waking');
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -358,9 +457,16 @@ async function mountChat() {
   // Without this the panel is blank until /chat/init returns.
   const loading = document.createElement('div');
   loading.id = 'mm-chat-loading';
-  loading.setAttribute('role', 'status');
+  // Screen readers get the message only, not each line as it is typed.
+  loading.innerHTML = `
+    <div class="mm-startup" aria-hidden="true"></div>
+    <div class="mm-loading-text" role="status"></div>
+  `;
   container.replaceChildren(loading);
+  startupText = null;
   showStatus(backendStatus);
+  // After showStatus: that status may be from page load, and a typed line can't be taken back.
+  startupText = createStartupText(/** @type {HTMLElement} */ (loading.querySelector('.mm-startup')));
 
   const { createAiChat } = await import(
     // @ts-expect-error -- CDN ESM URL; no local type declarations for @nlux/core.
@@ -404,6 +510,7 @@ async function mountChat() {
     });
 
   loading.remove();
+  startupText = null;
   chatInstance.mount(container);
   isInitialised = true;
 }
