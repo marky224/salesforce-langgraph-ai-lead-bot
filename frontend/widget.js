@@ -249,40 +249,57 @@ function createStartupText(box) {
   let timers = [];
   /** @type {BackendStatus | null} */
   let shown = null;
+  /** When the newest line is fully typed, so the next one doesn't type over it. */
+  let typedAt = 0;
 
-  /** @param {string} text */
-  const addLine = (text) => {
+  /**
+   * @param {string} text
+   * @param {number} charMs
+   */
+  const addLine = (text, charMs) => {
+    typedAt = performance.now() + text.length * charMs;
     const line = document.createElement('div');
     line.className = 'mm-startup-line';
     const typed = document.createElement('span');
     typed.className = 'mm-startup-text';
     typed.style.setProperty('--mm-chars', String(text.length));
+    typed.style.setProperty('--mm-char-ms', `${charMs}ms`);
     typed.textContent = text;
     line.append(typed);
     box.append(line);
   };
 
+  /**
+   * Type the intro lines still left, then `statusLines`.
+   * @param {string[]} statusLines
+   * @param {boolean} quick
+   */
+  const play = (statusLines, quick) => {
+    timers.forEach((timer) => window.clearTimeout(timer));
+    timers = [];
+    let delay = Math.max(0, typedAt - performance.now());
+    for (const text of intro) {
+      timers.push(window.setTimeout(() => {
+        intro.shift();
+        addLine(text, quick ? 10 : 38);
+      }, delay));
+      delay += quick ? 250 : 2200;
+    }
+    for (const text of statusLines) {
+      timers.push(window.setTimeout(() => addLine(text, 38), delay));
+      delay += 1500;
+    }
+  };
+
+  // No server line until this open's check answers or runs slow.
+  play([], false);
+
   return {
     show(status) {
       if (status === shown) return;
       shown = status;
-      timers.forEach((timer) => window.clearTimeout(timer));
-      timers = [];
-
-      // Slow while the server wakes (about 12 s), quick once its status is known.
-      const introGap = status === 'waking' ? 2200 : 250;
-      let delay = 0;
-      for (const text of intro) {
-        timers.push(window.setTimeout(() => {
-          intro.shift();
-          addLine(text);
-        }, delay));
-        delay += introGap;
-      }
-      for (const text of STARTUP_STATUS_LINES[status]) {
-        timers.push(window.setTimeout(() => addLine(text), delay));
-        delay += 1500;
-      }
+      // Slow while the server wakes (about 12 s), quick once it has answered.
+      play(STARTUP_STATUS_LINES[status], status !== 'waking');
     },
   };
 }
@@ -445,9 +462,10 @@ async function mountChat() {
     <div class="mm-loading-text" role="status"></div>
   `;
   container.replaceChildren(loading);
-  const startupBox = /** @type {HTMLElement} */ (loading.querySelector('.mm-startup'));
-  startupText = createStartupText(startupBox);
+  startupText = null;
   showStatus(backendStatus);
+  // After showStatus: that status may be from page load, and a typed line can't be taken back.
+  startupText = createStartupText(/** @type {HTMLElement} */ (loading.querySelector('.mm-startup')));
 
   const { createAiChat } = await import(
     // @ts-expect-error -- CDN ESM URL; no local type declarations for @nlux/core.

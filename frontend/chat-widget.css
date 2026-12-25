@@ -242,7 +242,12 @@
   flex: none;
   width: calc(var(--mm-chars) * 1ch);
   overflow: hidden;
-  animation: mm-startup-type calc(var(--mm-chars) * 38ms) steps(var(--mm-chars)) backwards;
+  animation: mm-startup-type calc(var(--mm-chars) * var(--mm-char-ms)) steps(var(--mm-chars)) backwards;
+}
+
+/* Phones held sideways: no room for the box and the message, so keep the message */
+@media (max-height: 430px) {
+  .mm-startup { display: none; }
 }
 
 @keyframes mm-startup-type {
